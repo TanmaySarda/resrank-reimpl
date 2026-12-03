@@ -16,6 +16,8 @@ numbers in a results dataset, so nothing is ever evaluated twice.
     entries/<run>__<latest|final>__step<N>/<dataset>.json    nDCG@10, per-query nDCG, version, step, settings
     entries/bm25__baseline__step0/...   entries/untrained__baseline__step0/...
     candidates/<dataset>.bm25.run       index/v<N>.json       logs/<run>/v<N>.jsonl       errors/v<N>.txt
+    retrieval/<snapshot>/<dataset>.json             the retrieval comparison (below): per-query numbers of every list
+    retrieval/<snapshot>/<dataset>.<list>.run.gz    dense and hybrid candidates, the three reranked lists
 
 Read them any time without a GPU: attach the dataset and run `python -m rreval report`, or load the JSON files directly.
 
@@ -48,7 +50,17 @@ beyond the built-in BM25: put a BM25 top-100 run from an external index at `cand
 and they are evaluated like the others, given the dataset files are present).
 
 ## Commands (`python -m rreval ...`)
-`prepare`, `baselines`, `run`, `status`, `publish`, `report`. See the notebook `notebooks/eval_all_versions.ipynb`.
+`prepare`, `baselines`, `run`, `status`, `publish`, `report`, `retrieval`, `retrieval-report`. See the notebook
+`notebooks/eval_all_versions.ipynb`.
+
+## Retrieval comparison (the paper's Table III): `retrieval` and `retrieval-report`
+For a few chosen models (checkpoint folders or `handle@version`), each reranks the top-100 from three first stages:
+BM25 (the stored candidates), Dense (the model's own encoder over the whole corpus, cosine) and Dense + BM25 (RRF,
+K = 60), each fed in its retriever's order. One job = one (model, dataset): the corpus is encoded once and those
+embeddings serve the dense search and all three reranks, so the BM25 row equals the version evaluation's number for
+that snapshot. Workers (one per GPU) claim jobs with lock directories; finished jobs, and finished downloaded models,
+are skipped. `retrieval-report` writes `first_stage`, `reranked`, `reranked_rrf_bm25` and `tests` (paired bootstrap
+per dataset and averaged) as CSV and markdown. Notebook cells 11 to 14.
 
 ## Notes
 - `rreval/core/` is a copy of the model code from the training project (`schemas.py`, `io_utils.py`, `model/{encoder,fusion,

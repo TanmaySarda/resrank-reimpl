@@ -1,4 +1,4 @@
-"""python -m rreval <command>   (prepare | baselines | run | status | publish | report)"""
+"""python -m rreval <command>   (prepare | baselines | run | status | publish | report | retrieval | retrieval-report)"""
 from __future__ import annotations
 
 import argparse
@@ -96,6 +96,57 @@ def cmd_report(a):
     print("\nfiles in", a.out, ":", ", ".join(sorted(p.name for p in Path(a.out).iterdir())))
 
 
+def resolve_model(spec: str, settings, cache_dir: Path, min_free_gb: float, run_filter=None):
+    """A model given as a checkpoint folder (e.g. an attached dataset) or as handle@version (downloaded).
+    Returns (meta, load(), cleanup()). With several snapshots in the place, the final one (or else the newest) is used."""
+    from rreval.runner import load_snapshot_model, make_kaggle_downloader
+    from rreval.versions import dedupe, find_snapshots
+    cleanup, version = (lambda: None), 0
+    if Path(spec).exists():
+        root = Path(spec)
+    elif "@" in spec:
+        handle, v = spec.rsplit("@", 1)
+        version = int(v)
+        download, drop = make_kaggle_downloader(handle, cache_dir, min_free_gb)
+        root = download(version)
+        cleanup = lambda: drop(root)                          # noqa: E731
+    else:
+        raise FileNotFoundError(f"{spec}: neither an existing folder nor handle@version")
+    snaps = [s for s in dedupe(find_snapshots(root)) if run_filter is None or s.run == run_filter]
+    if not snaps:
+        cleanup()
+        raise FileNotFoundError(f"{spec}: no complete checkpoint (encoder/, reranker/, train_state.json) found")
+    s = max(snaps, key=lambda s: (s.kind == "final", s.step))
+    meta = {"snapshot": s.id, "run": s.run, "kind": s.kind, "step": s.step, "version": version, "source": spec}
+    return meta, (lambda: load_snapshot_model(s.path, settings)), cleanup
+
+
+def cmd_retrieval(a):
+    from rreval.retrieval import run_jobs
+    store, settings = ResultsStore(a.results), _settings(a)
+    cache = {}
+
+    def prepared(ds):
+        if ds not in cache:
+            cache[ds] = prepare(ds, a.data_dir, store)
+        return cache[ds]
+
+    w = a.worker
+    models = [(spec, lambda spec=spec: resolve_model(spec, settings, Path(a.cache_dir) / f"dl{w}", a.min_free_gb))
+              for spec in a.model]
+    stats = run_jobs(models, a.datasets, prepared, a.data_dir, Path(a.results), Path(a.lock_dir),
+                     None if a.no_index_cache else Path(a.cache_dir) / "index", a.doc_batch_size,
+                     log=lambda m: print(f"[worker {w}] {m}" if m.strip() else m, flush=True))
+    print(f"[worker {w}] done: {stats}", flush=True)
+
+
+def cmd_retrieval_report(a):
+    from rreval.retrieval_report import make_retrieval_report
+    labels = dict(x.split("=", 1) for x in a.label)
+    make_retrieval_report(a.results, a.out, labels, a.causal, a.bidir, a.datasets or None, a.n_boot)
+    print((Path(a.out) / "tables.md").read_text())
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="rreval", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -129,6 +180,24 @@ def main(argv=None) -> None:
     p.add_argument("--chain", nargs="*", default=["stage1_full", "stage2_e2rank"],
                    help="runs that follow each other on the shared step axis (stage 2 starts from the end of stage 1)")
     p.set_defaults(fn=cmd_report)
+    p = sub.add_parser("retrieval", help="Table III: rerank BM25, dense and dense+BM25 candidates"); common(p)
+    p.add_argument("--model", nargs="+", required=True,
+                   help="checkpoint folders (e.g. attached datasets) and/or handle@version, e.g. tanmaysarda1/resrank-checkpoints@23")
+    p.add_argument("--worker", type=int, default=0, help="this process's number (log prefix, download folder)")
+    p.add_argument("--lock-dir", default="/kaggle/working/retrieval_locks", help="job claims shared by the workers")
+    p.add_argument("--cache-dir", default="/kaggle/temp/retrieval", help="downloads and the encoded corpus while a job runs")
+    p.add_argument("--no-index-cache", action="store_true", help="do not keep the encoded corpus on disk during a job")
+    p.add_argument("--doc-batch-size", type=int, default=64)
+    p.add_argument("--min-free-gb", type=float, default=12.0)
+    p.set_defaults(fn=cmd_retrieval)
+    p = sub.add_parser("retrieval-report"); common(p, datasets=False)
+    p.add_argument("--out", default="/kaggle/working/report/retrieval")
+    p.add_argument("--label", nargs="*", default=[], help="run=Label, e.g. stage2_e2rank='Stage 2 (causal)'")
+    p.add_argument("--causal", default=None, help="run name of the causal reranker, for the tests")
+    p.add_argument("--bidir", default=None, help="run name of the bidirectional reranker, for the tests")
+    p.add_argument("--datasets", nargs="*", default=[], help="column order (default: every dataset found)")
+    p.add_argument("--n-boot", type=int, default=10000)
+    p.set_defaults(fn=cmd_retrieval_report)
     a = ap.parse_args(argv)
     a.fn(a)
 

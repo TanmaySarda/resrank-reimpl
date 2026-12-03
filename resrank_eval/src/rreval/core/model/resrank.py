@@ -26,8 +26,8 @@ from rreval.core.model.losses import info_nce_loss, ranknet_loss, total_loss
 from rreval.core.model.prompts import DEFAULT_INSTRUCTION_TEMPLATE, format_instruction
 from rreval.core.model.reranker import RerankerLM
 from rreval.core.model.scoring import cosine_scores
-from rreval.core.model.sequence import (build_inputs_embeds, collate_sequences, gather_hidden,
-                                    length_mask, pad_stack)
+from rreval.core.model.sequence import (ATTENTION_MODES, POSITION_MODES, build_attention_mask, build_inputs_embeds,
+                                    build_position_ids, collate_sequences, gather_hidden, length_mask, pad_stack)
 from rreval.paths import checkpoint_parts
 from rreval.core.schemas import RankingSample
 
@@ -45,12 +45,18 @@ class ResRankConfig:
     lam: float = 0.1
     pair_reduction: str = "sum"
     passage_chunk_size: Optional[int] = None   # encode passages in chunks of this many (memory)
+    attention: str = "causal"              # causal (paper) | block_bidir: passages attend to each other both ways
+    passage_positions: str = "sequential"  # sequential (paper) | shared: all passages at one rotary position
 
     def __post_init__(self) -> None:
         if self.fusion_mode not in FUSION_MODES:
             raise ValueError(f"fusion_mode must be one of {FUSION_MODES}")
         if self.inject_mode not in INJECT_MODES:
             raise ValueError(f"inject_mode must be one of {INJECT_MODES}")
+        if self.attention not in ATTENTION_MODES:
+            raise ValueError(f"attention must be one of {ATTENTION_MODES}")
+        if self.passage_positions not in POSITION_MODES:
+            raise ValueError(f"passage_positions must be one of {POSITION_MODES}")
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ResRankConfig":
@@ -123,7 +129,11 @@ class ResRankModel(nn.Module):
         e_inj = [self.inject(e) for e in e_list]
         items = [self._sequence_for(q, e) for q, e in zip(queries, e_inj)]
         inputs_embeds, attention_mask, layouts = collate_sequences(items)
-        hidden = self.reranker(inputs_embeds, attention_mask)
+        L, dev = inputs_embeds.shape[1], inputs_embeds.device
+        if self.cfg.attention != "causal":        # the paper's model keeps the plain 2-D mask (bit-identical path)
+            attention_mask = build_attention_mask(layouts, L, dev, self.cfg.attention)
+        position_ids = build_position_ids(layouts, L, dev, self.cfg.passage_positions)
+        hidden = self.reranker(inputs_embeds, attention_mask, position_ids)
         h_p, passage_mask, h_eos = gather_hidden(hidden, layouts)
         e_pad = pad_stack(e_inj, n_max=h_p.shape[1])
         r = fuse(h_p, e_pad, self.cfg.fusion_mode)

@@ -150,3 +150,56 @@ def pad_stack(tensors: list[torch.Tensor], n_max: int | None = None) -> torch.Te
     for i, t in enumerate(tensors):
         out[i, : t.shape[0]] = t
     return out
+
+
+ATTENTION_MODES = ("causal", "block_bidir")
+POSITION_MODES = ("sequential", "shared")
+
+
+def build_attention_mask(layouts: list[SequenceLayout], seq_len: int, device=None,
+                         mode: str = "causal") -> torch.Tensor:
+    """(B, 1, L, L) bool mask, True where a query position may attend to a key position.
+
+    causal:      the usual lower-triangular mask (identical to what the model builds itself from a 2-D mask).
+    block_bidir: causal everywhere, except that the passage block attends fully within itself: every passage
+                 position sees every other passage, earlier or later. The prefix (instruction + query) still
+                 cannot see the passages, and the query anchor and EOS after the block see all of it, as before.
+    Padded key positions (beyond each sample's length) are always masked out.
+    """
+    if mode not in ATTENTION_MODES:
+        raise ValueError(f"attention mode must be one of {ATTENTION_MODES}, got {mode!r}")
+    B = len(layouts)
+    causal = torch.ones(seq_len, seq_len, dtype=torch.bool, device=device).tril()
+    real = length_mask([l.seq_len for l in layouts], seq_len, device)            # (B, L) real key positions
+    mask = causal.unsqueeze(0).expand(B, -1, -1).clone() & real.unsqueeze(1)
+    if mode == "block_bidir":
+        for i, l in enumerate(layouts):
+            mask[i, l.passage_start:l.passage_end, l.passage_start:l.passage_end] = True
+    return mask.unsqueeze(1)
+
+
+def build_position_ids(layouts: list[SequenceLayout], seq_len: int, device=None,
+                       mode: str = "sequential") -> torch.Tensor | None:
+    """(B, L) rotary position ids, or None for the default 0..L-1.
+
+    sequential: the default; passage i sits at position prefix_len + i, so the model can still tell the order
+                of the passages apart through the rotary embedding.
+    shared:     every passage gets the same position (prefix_len), and the anchor and EOS continue from
+                prefix_len + 1. Together with block_bidir attention this makes the reranker exactly
+                permutation-equivariant over the passages: shuffling the candidates shuffles the scores and
+                changes nothing else.
+    """
+    if mode not in POSITION_MODES:
+        raise ValueError(f"passage_positions must be one of {POSITION_MODES}, got {mode!r}")
+    if mode == "sequential":
+        return None
+    pos = torch.zeros(len(layouts), seq_len, dtype=torch.long, device=device)
+    for i, l in enumerate(layouts):
+        p = l.prefix_len
+        pos[i, :p] = torch.arange(p, device=device)
+        pos[i, l.passage_start:l.passage_end] = p
+        tail = l.seq_len - l.passage_end                                           # anchor + EOS
+        pos[i, l.passage_end:l.seq_len] = torch.arange(p + 1, p + 1 + tail, device=device)
+        if l.seq_len < seq_len:                                                    # padding: keep counting
+            pos[i, l.seq_len:] = torch.arange(p + 1 + tail, p + 1 + tail + seq_len - l.seq_len, device=device)
+    return pos
